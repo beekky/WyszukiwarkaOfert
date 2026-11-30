@@ -1,27 +1,29 @@
 import difflib
 import hashlib
 import html
+import json
 import math
 import re
+import time
 from datetime import datetime, timezone
+from urllib.parse import quote, urlencode
 
 import pandas as pd
+import requests as std_requests
 import streamlit as st
 
 try:
-    from curl_cffi import requests as http_client
+    from curl_cffi import requests as cffi_requests
     HAS_CURL_CFFI = True
 except ImportError:
-    import requests as http_client
+    cffi_requests = None
     HAS_CURL_CFFI = False
-
-import requests as std_requests
 
 # ==========================================
 # KONFIGURACJA APLIKACJI I MONETYZACJI
 # ==========================================
 st.set_page_config(
-    page_title="SmartOLX 2.1 - Strażnik Trafności, Stanu i Lokalizacji",
+    page_title="SmartOLX 2.2 - Strażnik Trafności, Stanu i Anti-403",
     page_icon="🎯",
     layout="wide",
 )
@@ -43,26 +45,41 @@ AFFILIATE_PARTNERS = {
     },
 }
 
-OLX_HEADERS = {
+# Nagłówki spójne z natywnym żądaniem przeglądarki (BEZ nadpisywania User-Agent i BEZ fałszywego Origin!)
+API_XHR_HEADERS = {
     "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
-    "Origin": "https://www.olx.pl",
-    "Referer": "https://www.olx.pl/",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
+    "Accept-Language": "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.olx.pl/oferty/",
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
+
+HTML_NAV_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.olx.pl/",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "same-origin",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+FALLBACK_STD_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
 
 NOMINATIM_HEADERS = {
     "Accept": "application/json",
     "Accept-Language": "pl",
-    "User-Agent": "SmartOLX-Community-Search/2.1 (educational-streamlit-app)",
+    "User-Agent": "SmartOLX-Community-Search/2.2 (educational-streamlit-app)",
 }
 
 OLX_API_RADII = [2, 5, 10, 15, 30, 50, 75, 100]
 USER_RADII_OPTIONS = [0, 2, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 150]
+BROWSER_PROFILES = ["chrome124", "chrome120", "safari17_0", "chrome"]
 _PL_TRANS = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzacelnoszz")
 
 
@@ -70,64 +87,72 @@ def _fold_pl(text: str) -> str:
     return text.translate(_PL_TRANS).lower()
 
 
+def _get_secret(key: str) -> str:
+    try:
+        return str(st.secrets.get(key, "")).strip()
+    except Exception:
+        return ""
+
+
 # ==========================================
-# BAZA MIAST POLSKI
+# BAZA MIAST POLSKI (Z WBUDOWANYMI CITY_ID OLX — MNIEJ ZAPYTAŃ DO API!)
 # ==========================================
+# Format: klucz -> (Nazwa, slug_olx, lat, lon, verified_olx_city_id_lub_None)
 PL_CITIES_DB = {
-    "warszawa": ("Warszawa", "warszawa", 52.2297, 21.0122),
-    "kraków": ("Kraków", "krakow", 50.0647, 19.9450),
-    "krakow": ("Kraków", "krakow", 50.0647, 19.9450),
-    "wrocław": ("Wrocław", "wroclaw", 51.1079, 17.0385),
-    "wroclaw": ("Wrocław", "wroclaw", 51.1079, 17.0385),
-    "poznań": ("Poznań", "poznan", 52.4064, 16.9252),
-    "poznan": ("Poznań", "poznan", 52.4064, 16.9252),
-    "gdańsk": ("Gdańsk", "gdansk", 54.3520, 18.6466),
-    "gdansk": ("Gdańsk", "gdansk", 54.3520, 18.6466),
-    "gdynia": ("Gdynia", "gdynia", 54.5189, 18.5305),
-    "sopot": ("Sopot", "sopot", 54.4416, 18.5601),
-    "szczecin": ("Szczecin", "szczecin", 53.4285, 14.5528),
-    "łódź": ("Łódź", "lodz", 51.7592, 19.4560),
-    "lodz": ("Łódź", "lodz", 51.7592, 19.4560),
-    "lublin": ("Lublin", "lublin", 51.2465, 22.5684),
-    "białystok": ("Białystok", "bialystok", 53.1325, 23.1688),
-    "bialystok": ("Białystok", "bialystok", 53.1325, 23.1688),
-    "bydgoszcz": ("Bydgoszcz", "bydgoszcz", 53.1235, 18.0084),
-    "toruń": ("Toruń", "torun", 53.0138, 18.5984),
-    "torun": ("Toruń", "torun", 53.0138, 18.5984),
-    "katowice": ("Katowice", "katowice", 50.2649, 19.0238),
-    "gliwice": ("Gliwice", "gliwice", 50.2945, 18.6714),
-    "zabrze": ("Zabrze", "zabrze", 50.3249, 18.7857),
-    "bytom": ("Bytom", "bytom", 50.3484, 18.9157),
-    "sosnowiec": ("Sosnowiec", "sosnowiec", 50.2863, 19.1041),
-    "chorzów": ("Chorzów", "chorzow", 50.2975, 18.9545),
-    "chorzow": ("Chorzów", "chorzow", 50.2975, 18.9545),
-    "tychy": ("Tychy", "tychy", 50.1372, 18.9664),
-    "mikołów": ("Mikołów", "mikolow", 50.1695, 18.9042),
-    "mikolow": ("Mikołów", "mikolow", 50.1695, 18.9042),
-    "pszczyna": ("Pszczyna", "pszczyna", 49.9781, 18.9419),
-    "rybnik": ("Rybnik", "rybnik", 50.1022, 18.5463),
-    "dąbrowa górnicza": ("Dąbrowa Górnicza", "dabrowa-gornicza", 50.3217, 19.1949),
-    "jaworzno": ("Jaworzno", "jaworzno", 50.2053, 19.2750),
-    "mysłowice": ("Mysłowice", "myslowice", 50.2080, 19.1661),
-    "tarnowskie góry": ("Tarnowskie Góry", "tarnowskie-gory", 50.4441, 18.8556),
-    "bielsko-biała": ("Bielsko-Biała", "bielsko-biala", 49.8224, 19.0444),
-    "bielsko": ("Bielsko-Biała", "bielsko-biala", 49.8224, 19.0444),
-    "częstochowa": ("Częstochowa", "czestochowa", 50.8118, 19.1203),
-    "czestochowa": ("Częstochowa", "czestochowa", 50.8118, 19.1203),
-    "rzeszów": ("Rzeszów", "rzeszow", 50.0412, 21.9991),
-    "rzeszow": ("Rzeszów", "rzeszow", 50.0412, 21.9991),
-    "kielce": ("Kielce", "kielce", 50.8661, 20.6286),
-    "olsztyn": ("Olsztyn", "olsztyn", 53.7784, 20.4801),
-    "opole": ("Opole", "opole", 50.6751, 17.9213),
-    "radom": ("Radom", "radom", 51.4027, 21.1471),
-    "zielona góra": ("Zielona Góra", "zielona-gora", 51.9356, 15.5062),
-    "gorzów wielkopolski": ("Gorzów Wielkopolski", "gorzow-wielkopolski", 52.7325, 15.2369),
-    "płock": ("Płock", "plock", 52.5463, 19.7065),
-    "koszalin": ("Koszalin", "koszalin", 54.1943, 16.1715),
-    "kalisz": ("Kalisz", "kalisz", 51.7673, 18.0853),
-    "legnica": ("Legnica", "legnica", 51.2070, 16.1553),
-    "tarnów": ("Tarnów", "tarnow", 50.0121, 20.9858),
-    "nowy sącz": ("Nowy Sącz", "nowy-sacz", 49.6175, 20.7153),
+    "warszawa": ("Warszawa", "warszawa", 52.2297, 21.0122, 17871),
+    "kraków": ("Kraków", "krakow", 50.0647, 19.9450, 8959),
+    "krakow": ("Kraków", "krakow", 50.0647, 19.9450, 8959),
+    "wrocław": ("Wrocław", "wroclaw", 51.1079, 17.0385, 19701),
+    "wroclaw": ("Wrocław", "wroclaw", 51.1079, 17.0385, 19701),
+    "poznań": ("Poznań", "poznan", 52.4064, 16.9252, 13983),
+    "poznan": ("Poznań", "poznan", 52.4064, 16.9252, 13983),
+    "gdańsk": ("Gdańsk", "gdansk", 54.3520, 18.6466, 5659),
+    "gdansk": ("Gdańsk", "gdansk", 54.3520, 18.6466, 5659),
+    "gdynia": ("Gdynia", "gdynia", 54.5189, 18.5305, None),
+    "sopot": ("Sopot", "sopot", 54.4416, 18.5601, None),
+    "szczecin": ("Szczecin", "szczecin", 53.4285, 14.5528, None),
+    "łódź": ("Łódź", "lodz", 51.7592, 19.4560, 10609),
+    "lodz": ("Łódź", "lodz", 51.7592, 19.4560, 10609),
+    "lublin": ("Lublin", "lublin", 51.2465, 22.5684, None),
+    "białystok": ("Białystok", "bialystok", 53.1325, 23.1688, None),
+    "bialystok": ("Białystok", "bialystok", 53.1325, 23.1688, None),
+    "bydgoszcz": ("Bydgoszcz", "bydgoszcz", 53.1235, 18.0084, None),
+    "toruń": ("Toruń", "torun", 53.0138, 18.5984, None),
+    "torun": ("Toruń", "torun", 53.0138, 18.5984, None),
+    "katowice": ("Katowice", "katowice", 50.2649, 19.0238, 7691),
+    "gliwice": ("Gliwice", "gliwice", 50.2945, 18.6714, None),
+    "zabrze": ("Zabrze", "zabrze", 50.3249, 18.7857, 20327),
+    "bytom": ("Bytom", "bytom", 50.3484, 18.9157, None),
+    "sosnowiec": ("Sosnowiec", "sosnowiec", 50.2863, 19.1041, None),
+    "chorzów": ("Chorzów", "chorzow", 50.2975, 18.9545, None),
+    "chorzow": ("Chorzów", "chorzow", 50.2975, 18.9545, None),
+    "tychy": ("Tychy", "tychy", 50.1372, 18.9664, None),
+    "mikołów": ("Mikołów", "mikolow", 50.1695, 18.9042, None),
+    "mikolow": ("Mikołów", "mikolow", 50.1695, 18.9042, None),
+    "pszczyna": ("Pszczyna", "pszczyna", 49.9781, 18.9419, None),
+    "rybnik": ("Rybnik", "rybnik", 50.1022, 18.5463, None),
+    "dąbrowa górnicza": ("Dąbrowa Górnicza", "dabrowa-gornicza", 50.3217, 19.1949, None),
+    "jaworzno": ("Jaworzno", "jaworzno", 50.2053, 19.2750, None),
+    "mysłowice": ("Mysłowice", "myslowice", 50.2080, 19.1661, None),
+    "tarnowskie góry": ("Tarnowskie Góry", "tarnowskie-gory", 50.4441, 18.8556, None),
+    "bielsko-biała": ("Bielsko-Biała", "bielsko-biala", 49.8224, 19.0444, None),
+    "bielsko": ("Bielsko-Biała", "bielsko-biala", 49.8224, 19.0444, None),
+    "częstochowa": ("Częstochowa", "czestochowa", 50.8118, 19.1203, None),
+    "czestochowa": ("Częstochowa", "czestochowa", 50.8118, 19.1203, None),
+    "rzeszów": ("Rzeszów", "rzeszow", 50.0412, 21.9991, None),
+    "rzeszow": ("Rzeszów", "rzeszow", 50.0412, 21.9991, None),
+    "kielce": ("Kielce", "kielce", 50.8661, 20.6286, None),
+    "olsztyn": ("Olsztyn", "olsztyn", 53.7784, 20.4801, None),
+    "opole": ("Opole", "opole", 50.6751, 17.9213, None),
+    "radom": ("Radom", "radom", 51.4027, 21.1471, None),
+    "zielona góra": ("Zielona Góra", "zielona-gora", 51.9356, 15.5062, None),
+    "gorzów wielkopolski": ("Gorzów Wielkopolski", "gorzow-wielkopolski", 52.7325, 15.2369, None),
+    "płock": ("Płock", "plock", 52.5463, 19.7065, None),
+    "koszalin": ("Koszalin", "koszalin", 54.1943, 16.1715, None),
+    "kalisz": ("Kalisz", "kalisz", 51.7673, 18.0853, None),
+    "legnica": ("Legnica", "legnica", 51.2070, 16.1553, None),
+    "tarnów": ("Tarnów", "tarnow", 50.0121, 20.9858, None),
+    "nowy sącz": ("Nowy Sącz", "nowy-sacz", 49.6175, 20.7153, None),
 }
 
 CITY_STEMS = {
@@ -189,7 +214,6 @@ INFLECTION_MAP = {
     "gamingowego": "gamingowy", "bezprzewodowego": "bezprzewodowy",
 }
 
-# Równoważne określenia (w formie bez polskich znaków) dla Strażnika Trafności
 TOKEN_EQUIVALENTS = {
     "rower": ["kolarzowka", "szosowka", "szosa", "gravel", "mtb", "damka", "bmx"],
     "szosowy": ["kolarzowka", "szosowka", "szosa"],
@@ -213,14 +237,12 @@ TOKEN_EQUIVALENTS = {
     "karta": ["gpu", "rtx", "gtx", "radeon", "geforce"],
 }
 
-# Nazwy ogólne kategorii, które sprzedawca często pomija w tytule, gdy wpisuje konkretną markę/model (np. "Lenovo ThinkPad T14" bez słowa "laptop")
 OPTIONAL_CATEGORY_WORDS = {
     "telefon", "smartfon", "komorka", "laptop", "notebook", "ultrabook",
     "komputer", "konsola", "samochod", "auto", "telewizor", "tv",
     "zegarek", "smartwatch", "aparat", "urzadzenie", "sprzet", "karta", "graficzna",
 }
 
-# Główne rzeczowniki przedmiotów — jeśli występują w zapytaniu (i nie są w OPTIONAL_CATEGORY_WORDS), muszą być w samym tytule
 HEAD_ITEM_NOUNS = {
     "rower", "kolarzowka", "hulajnoga", "fotel", "krzeslo", "biurko", "stol",
     "lozko", "kanapa", "sofa", "szafa", "komoda", "materac", "wozek",
@@ -232,7 +254,6 @@ HEAD_ITEM_NOUNS = {
     "narty", "deska", "snowboard", "namiot", "mieszkanie", "pokoj", "dzialka",
 }
 
-# Przymiotniki cech/podtypów — mogą wystąpić w tytule LUB w opisie (o ile główny przedmiot jest w tytule)
 DESCRIPTIVE_MODIFIERS = {
     "szosowy", "gorski", "miejski", "trekkingowy", "crossowy", "elektryczny",
     "ergonomiczny", "biurowy", "obrotowy", "gamingowy", "poleasingowy",
@@ -242,7 +263,6 @@ DESCRIPTIVE_MODIFIERS = {
     "caloroczne", "aluminiowe", "stalowe", "spalinowa", "akumulatorowa",
 }
 
-# Słowa wskazujące, że ogłoszenie to tylko akcesorium do przedmiotu, a nie sam przedmiot
 ACCESSORY_GUARD_WORDS = {
     "etui", "pokrowiec", "futeral", "case", "szklo", "folia", "uchwyt",
     "ladowarka", "zasilacz", "kabel", "przewod", "adapter", "przejsciowka",
@@ -252,7 +272,6 @@ ACCESSORY_GUARD_WORDS = {
     "licznik", "kask", "spodenki", "buty", "rekawiczki", "stojak", "wieszak",
 }
 
-# Sprawdzone, jednoznaczne literówki marek (bez losowego psucia krótkich słów)
 PHONETIC_TYPOS = {
     "iphone": ["ajfon", "ipone"],
     "macbook": ["makbuk", "mackbook"],
@@ -336,10 +355,208 @@ CONDITION_META = {
 
 
 # ==========================================
+# SILNIK POŁĄCZEŃ ANTY-403 (3 WARSTWY)
+# ==========================================
+def _create_cffi_session(profile_name: str, proxy_url: str = ""):
+    if not HAS_CURL_CFFI:
+        return None
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    for candidate in (profile_name, "chrome"):
+        try:
+            sess = cffi_requests.Session(impersonate=candidate, proxies=proxies)
+            # Rozgrzewanie ciasteczek CloudFront / OLX na stronie głównej
+            sess.get("https://www.olx.pl/", headers=HTML_NAV_HEADERS, timeout=10)
+            return sess
+        except Exception:
+            continue
+    return None
+
+
+@st.cache_resource(show_spinner=False)
+def _get_cached_session_box() -> dict:
+    return {"session": None, "profile_idx": 0, "proxy": ""}
+
+
+def _direct_or_proxy_get(url: str, params: dict | None, is_html: bool, proxy_url: str = "", timeout: int = 14):
+    headers = HTML_NAV_HEADERS if is_html else API_XHR_HEADERS
+
+    if HAS_CURL_CFFI:
+        box = _get_cached_session_box()
+        if box["session"] is None or box["proxy"] != proxy_url:
+            prof = BROWSER_PROFILES[box["profile_idx"] % len(BROWSER_PROFILES)]
+            box["session"] = _create_cffi_session(prof, proxy_url)
+            box["proxy"] = proxy_url
+
+        # Próba z obecną sesją, a w razie 403 rotacja profilu TLS i świeże ciasteczka
+        for attempt in range(2):
+            sess = box["session"]
+            if sess is not None:
+                try:
+                    resp = sess.get(url, params=params, headers=headers, timeout=timeout)
+                    if resp.status_code != 403 or attempt == 1:
+                        return resp
+                except Exception:
+                    pass
+            # Rotacja profilu przeglądarki po 403
+            box["profile_idx"] = (box["profile_idx"] + 1) % len(BROWSER_PROFILES)
+            new_prof = BROWSER_PROFILES[box["profile_idx"]]
+            box["session"] = _create_cffi_session(new_prof, proxy_url)
+
+    # Ostateczny fallback do standardowego requests (gdy brak curl_cffi)
+    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
+    std_hdrs = {**headers, "User-Agent": FALLBACK_STD_UA}
+    return std_requests.get(url, params=params, headers=std_hdrs, proxies=proxies, timeout=timeout)
+
+
+def _relay_get(target_url: str, scrape_do_token: str, scraperapi_key: str, is_html: bool):
+    """Warstwa 3: Wywoływana TYLKO wtedy, gdy bezpośrednie zapytanie dostanie 403 (blokada IP chmury)."""
+    if scrape_do_token:
+        # Najpierw zwykłe proxy Scrape.do (1 kredyt), a jeśli WAF nadal blokuje — polskie IP residential (super=true)
+        for extra_params in (
+            {"token": scrape_do_token, "url": target_url},
+            {"token": scrape_do_token, "url": target_url, "super": "true", "geoCode": "pl"},
+        ):
+            try:
+                r = std_requests.get("https://api.scrape.do/", params=extra_params, timeout=25)
+                if r.status_code == 200:
+                    return r
+            except Exception:
+                continue
+
+    if scraperapi_key:
+        try:
+            r = std_requests.get(
+                "https://api.scraperapi.com/",
+                params={"api_key": scraperapi_key, "url": target_url, "country_code": "pl"},
+                timeout=25,
+            )
+            if r.status_code == 200:
+                return r
+        except Exception:
+            pass
+
+    return None
+
+
+def smart_olx_get(
+    url: str,
+    params: dict | None = None,
+    is_html: bool = False,
+    proxy_url: str = "",
+    scrape_do_token: str = "",
+    scraperapi_key: str = "",
+):
+    resp = _direct_or_proxy_get(url, params=params, is_html=is_html, proxy_url=proxy_url)
+    if resp is not None and resp.status_code == 200:
+        return resp, "direct"
+
+    # Jeśli dostaliśmy 403 i skonfigurowano darmową bramkę anty-WAF -> automatyczne przełączenie
+    if (resp is None or resp.status_code in (403, 429, 503)) and (scrape_do_token or scraperapi_key):
+        full_target = f"{url}?{urlencode(params)}" if params else url
+        relay_resp = _relay_get(full_target, scrape_do_token, scraperapi_key, is_html=is_html)
+        if relay_resp is not None and relay_resp.status_code == 200:
+            return relay_resp, "relay"
+
+    return resp, "failed"
+
+
+# ==========================================
+# WARSTWA 2: PARSER HTML (__PRERENDERED_STATE__)
+# ==========================================
+def _normalize_prerendered_ad(ad: dict) -> dict:
+    """Konwertuje ogłoszenie z HTML window.__PRERENDERED_STATE__ do formatu identycznego z /api/v1/offers/."""
+    loc = ad.get("location") or {}
+    city_n = (loc.get("city") or {}).get("name") if isinstance(loc.get("city"), dict) else (loc.get("cityName") or "")
+    dist_n = (loc.get("district") or {}).get("name") if isinstance(loc.get("district"), dict) else (loc.get("districtName") or "")
+    reg_n = (loc.get("region") or {}).get("name") if isinstance(loc.get("region"), dict) else (loc.get("regionName") or "")
+
+    norm_params = []
+    price_obj = ad.get("price") or {}
+    if isinstance(price_obj, dict):
+        reg_p = price_obj.get("regularPrice") or {}
+        val = reg_p.get("value")
+        curr = reg_p.get("currencyCode") or "PLN"
+        disp = price_obj.get("displayValue") or (f"{val} {curr}" if val else "Brak ceny")
+        neg = bool(reg_p.get("negotiable") or price_obj.get("negotiable"))
+        if val is None and disp:
+            nums = re.findall(r"\d+", disp.replace(" ", ""))
+            if nums:
+                val = float(nums[0])
+        norm_params.append({
+            "key": "price",
+            "value": {"value": val, "currency": curr, "label": disp, "negotiable": neg},
+        })
+
+    for p in ad.get("params") or []:
+        if p.get("key") == "state":
+            v = p.get("value")
+            if isinstance(v, dict):
+                norm_params.append(p)
+            else:
+                norm_params.append({
+                    "key": "state",
+                    "value": {
+                        "label": str(v or "Nie podano"),
+                        "key": str(p.get("normalizedValue") or "").lower(),
+                    },
+                })
+
+    norm_photos = []
+    for ph in ad.get("photos") or []:
+        if isinstance(ph, str):
+            norm_photos.append({"link": ph.replace(";s=", ";s=")})
+        elif isinstance(ph, dict):
+            norm_photos.append(ph)
+
+    return {
+        "id": ad.get("id"),
+        "title": ad.get("title") or "",
+        "description": ad.get("description") or "",
+        "url": ad.get("url") or "",
+        "created_time": ad.get("createdTime") or ad.get("created_time") or "",
+        "business": bool(ad.get("isBusiness") or ad.get("business")),
+        "delivery": ad.get("delivery") or {},
+        "map": ad.get("map") or {},
+        "user": ad.get("user") or {},
+        "location": {
+            "city": {"name": city_n or "Polska"},
+            "district": {"name": dist_n},
+            "region": {"name": reg_n},
+        },
+        "photos": norm_photos,
+        "params": norm_params,
+    }
+
+
+def extract_offers_from_html_state(html_body: str) -> list[dict]:
+    marker = "window.__PRERENDERED_STATE__"
+    idx = html_body.find(marker)
+    if idx == -1:
+        return []
+    eq_idx = html_body.find("=", idx + len(marker))
+    if eq_idx == -1:
+        return []
+
+    sub = html_body[eq_idx + 1:].lstrip()
+    try:
+        decoder = json.JSONDecoder()
+        first_pass, _ = decoder.raw_decode(sub)
+        state = json.loads(first_pass) if isinstance(first_pass, str) else first_pass
+        listing_root = (state.get("listing") or {}).get("listing") or {}
+        # Blokada pustych wyszukiwań zastępczych w HTML
+        total_ads = listing_root.get("totalElements")
+        if total_ads is not None and int(total_ads) == 0:
+            return []
+        ads = listing_root.get("ads") or []
+        return [_normalize_prerendered_ad(ad) for ad in ads if isinstance(ad, dict) and ad.get("id")]
+    except Exception:
+        return []
+
+
+# ==========================================
 # STRAŻNIK TRAFNOŚCI PRZEDMIOTU (RELEVANCE GATE)
 # ==========================================
 def _strip_title_spam(title_folded: str) -> str:
-    """Usuwa z tytułu dopiski o zamianie oraz spam porównawczy typu '(nie iPhone, Samsung)'."""
     cleaned = re.sub(
         r"\b(?:zamienie|zamiana|mozliwa\s+zamiana|lub\s+zamiana)\s+(?:na|za)\b.*$",
         " ",
@@ -356,16 +573,11 @@ def _strip_title_spam(title_folded: str) -> str:
 def _single_variant_matches(variant: str, text_folded: str, text_words: list[str], allow_fuzzy: bool) -> bool:
     if not variant:
         return True
-
-    # Fraza wielowyrazowa (np. "playstation 5", "steam deck")
     if " " in variant:
         return bool(re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", text_folded))
-
-    # Czysta liczba (np. "13", "105", "4070", "5") — bez sklejania z innymi cyframi (2013 != 13)
     if variant.isdigit():
         return bool(re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![0-9])", text_folded))
 
-    # Kod alfanumeryczny modelu (np. "t14" <-> "t-14", "s23" <-> "s 23", "a4", "b8", "ps5", "v15")
     m_code = re.match(r"^([a-z]{1,4})(\d{1,4})([a-z]{0,3})$", variant)
     if m_code:
         p1, digits, p2 = m_code.groups()
@@ -375,11 +587,9 @@ def _single_variant_matches(variant: str, text_folded: str, text_words: list[str
     if any(ch.isdigit() for ch in variant):
         return bool(re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", text_folded))
 
-    # Krótkie oznaczenia wersji (np. "pro", "max", "air", "ti", "mtb", "tv") — pełne słowo ("pro" != "promocja")
     if len(variant) <= 3:
         return variant in text_words
 
-    # Polskie słowa (długość >= 4) z obsługą odmiany i blokadą przymiotników relacyjnych ("rower" != "rowerowy")
     stem = re.sub(
         r"(?:ami|ach|ego|emu|iej|ych|ymi|iom|om|ow|ie|ze|em|iu|ia|y|i|a|e|u|o)$",
         "",
@@ -421,10 +631,6 @@ def is_offer_relevant(
     active_query: str,
     typo_info: tuple[str, str] | None = None,
 ) -> bool:
-    """
-    Zwraca True TYLKO wtedy, gdy ogłoszenie faktycznie dotyczy szukanego przedmiotu.
-    Blokuje ogłoszenia zastępcze z miasta, oferty pracy, usługi, 'Kupię' oraz przypadkowe akcesoria.
-    """
     q_folded = _fold_pl(active_query)
     raw_title_folded = _fold_pl(title)
     eff_title = _strip_title_spam(raw_title_folded)
@@ -434,7 +640,6 @@ def is_offer_relevant(
     full_words = re.findall(r"[a-z0-9]+", full_folded)
     url_low = url.lower()
 
-    # 1. Blokada ofert pracy, usług, wypożyczalni i ogłoszeń "Kupię / Szukam"
     if has_salary_param and "praca" not in q_folded:
         return False
     for bad_seg, trigger_word in (
@@ -454,7 +659,6 @@ def is_offer_relevant(
         ):
             return False
 
-    # 2. Blokada akcesoriów udających główny przedmiot (np. "Etui do iPhone 13", "Uchwyt do roweru")
     user_searches_accessory = any(aw in q_folded.split() for aw in ACCESSORY_GUARD_WORDS)
     if not user_searches_accessory:
         if eff_title_words and eff_title_words[0] in ACCESSORY_GUARD_WORDS:
@@ -465,7 +669,6 @@ def is_offer_relevant(
         ):
             return False
 
-    # 3. Dla Łowcy Literówek: tytuł MUSI dosłownie zawierać błędnie zapisane słowo
     orig_word_f, typo_word_f = ("", "")
     if typo_info:
         orig_word_f = _fold_pl(typo_info[0])
@@ -473,22 +676,15 @@ def is_offer_relevant(
         if typo_word_f not in eff_title_words and typo_word_f not in eff_title:
             return False
 
-    # 4. Normalizacja specjalna dla PlayStation 4 / 5 <-> PS4 / PS5
     normalized_q = re.sub(r"\bplaystation\s*5\b", "ps5", q_folded)
     normalized_q = re.sub(r"\bplaystation\s*4\b", "ps4", normalized_q)
     q_tokens = [t for t in re.findall(r"[a-z0-9.+/-]+", normalized_q) if len(t) >= 2 or t.isdigit()]
     if not q_tokens:
         return True
 
-    # Podmiana słowa oryginalnego na literówkę, jeśli oceniamy trafienie z Łowcy Literówek
     if typo_info:
         q_tokens = [typo_word_f if t == orig_word_f else t for t in q_tokens]
 
-    # Podział tokenów na role:
-    # - head_nouns: główne rzeczowniki (np. rower, fotel, ekspres) -> MUSZĄ być w tytule
-    # - strict_ids: marki, modele, liczby, wersje (np. iphone, 13, pro, t14, shimano)
-    # - optional_cats: ogólne słowa ("laptop", "telefon"), pomijane w tytule TYLKO gdy obok jest marka/model
-    # - modifiers: przymiotniki cech ("szosowy", "ergonomiczny") -> tytuł LUB opis
     non_optional = [t for t in q_tokens if t not in OPTIONAL_CATEGORY_WORDS]
     has_specific_brand_or_model = any(
         (t not in OPTIONAL_CATEGORY_WORDS and t not in DESCRIPTIVE_MODIFIERS and t not in HEAD_ITEM_NOUNS)
@@ -504,33 +700,25 @@ def is_offer_relevant(
         and (t not in OPTIONAL_CATEGORY_WORDS or not has_specific_brand_or_model)
     ]
 
-    # A. Jeśli w zapytaniu jest główny rzeczownik przedmiotu (np. "rower", "fotel"), MUSI być w tytule
     for hn in head_nouns:
         if not token_matches_in_text(hn, eff_title, eff_title_words, allow_fuzzy=True):
             return False
 
-    # B. Weryfikacja marek, modeli i oznaczeń liczbowych
     if not head_nouns and strict_ids:
-        # Brak polskiego rzeczownika (np. "iPhone 13 Pro", "ThinkPad T14", "Canyon Aeroad"):
-        # WSZYSTKIE tokeny marki i modelu muszą wystąpić bezpośrednio w tytule!
         for sid in strict_ids:
             is_typo_tok = bool(typo_info and sid == typo_word_f)
             if not token_matches_in_text(sid, eff_title, eff_title_words, allow_fuzzy=not is_typo_tok):
                 return False
     elif head_nouns and strict_ids:
-        # Jest rzeczownik w tytule + doprecyzowanie marki/osprzętu (np. "rower szosowy Shimano 105"):
-        # Każdy token musi wystąpić przynajmniej w tytule lub opisie
         for sid in strict_ids:
             is_typo_tok = bool(typo_info and sid == typo_word_f)
             if not token_matches_in_text(sid, full_folded, full_words, allow_fuzzy=not is_typo_tok):
                 return False
 
-    # C. Wszystkie przymiotniki cech (np. "szosowy", "ergonomiczny") muszą być w tytule lub opisie
     for mod in modifiers:
         if not token_matches_in_text(mod, full_folded, full_words, allow_fuzzy=True):
             return False
 
-    # D. Zabezpieczenie końcowe: co najmniej jeden istotny wyraz z zapytania MUSI być w samym tytule
     anchor_pool = non_optional if non_optional else q_tokens
     if not any(token_matches_in_text(t, eff_title, eff_title_words, allow_fuzzy=True) for t in anchor_pool):
         return False
@@ -564,17 +752,6 @@ def _slugify_pl(name: str) -> str:
     return re.sub(r"[^a-z0-9-]", "", s)
 
 
-def _olx_get(url: str, params: dict | None = None, timeout: int = 12):
-    if HAS_CURL_CFFI:
-        try:
-            return http_client.get(
-                url, params=params, headers=OLX_HEADERS, impersonate="chrome", timeout=timeout
-            )
-        except Exception:
-            pass
-    return std_requests.get(url, params=params, headers=OLX_HEADERS, timeout=timeout)
-
-
 @st.cache_data(ttl=86400, show_spinner=False)
 def geocode_polish_place(place_input: str) -> dict | None:
     if not place_input or not place_input.strip():
@@ -584,7 +761,7 @@ def geocode_polish_place(place_input: str) -> dict | None:
     key = clean.lower()
 
     if key in PL_CITIES_DB:
-        c_name, c_slug, lat, lon = PL_CITIES_DB[key]
+        c_name, c_slug, lat, lon, known_cid = PL_CITIES_DB[key]
         return {
             "display_name": c_name,
             "city_name": c_name,
@@ -592,11 +769,12 @@ def geocode_polish_place(place_input: str) -> dict | None:
             "lat": lat,
             "lon": lon,
             "county": c_name,
+            "known_city_id": known_cid,
         }
 
     for stem, db_key in CITY_STEMS.items():
         if key.startswith(stem) and len(key) <= len(stem) + 4 and db_key in PL_CITIES_DB:
-            c_name, c_slug, lat, lon = PL_CITIES_DB[db_key]
+            c_name, c_slug, lat, lon, known_cid = PL_CITIES_DB[db_key]
             return {
                 "display_name": c_name,
                 "city_name": c_name,
@@ -604,6 +782,7 @@ def geocode_polish_place(place_input: str) -> dict | None:
                 "lat": lat,
                 "lon": lon,
                 "county": c_name,
+                "known_city_id": known_cid,
             }
 
     try:
@@ -635,6 +814,7 @@ def geocode_polish_place(place_input: str) -> dict | None:
                 suburb = addr.get("suburb") or addr.get("neighbourhood") or ""
                 county = re.sub(r"^powiat\s+", "", addr.get("county") or "", flags=re.I).strip()
                 disp = f"{town}, {suburb}" if suburb and suburb.lower() != town.lower() else town
+                known_cid = PL_CITIES_DB.get(town.lower(), (None, None, None, None, None))[4]
                 return {
                     "display_name": disp,
                     "city_name": town,
@@ -642,6 +822,7 @@ def geocode_polish_place(place_input: str) -> dict | None:
                     "lat": float(hit["lat"]),
                     "lon": float(hit["lon"]),
                     "county": county,
+                    "known_city_id": known_cid,
                 }
     except Exception:
         pass
@@ -653,49 +834,44 @@ def geocode_polish_place(place_input: str) -> dict | None:
         "lat": None,
         "lon": None,
         "county": "",
+        "known_city_id": None,
     }
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def resolve_olx_city_id(city_name: str, slug: str, lat: float | None, lon: float | None, county: str = "") -> tuple[int | None, bool]:
-    candidates = [(city_name, slug, True)]
-    if county and county.lower() != city_name.lower():
-        candidates.append((county, _slugify_pl(county), False))
+def resolve_olx_city_id(
+    city_name: str,
+    slug: str,
+    known_city_id: int | None,
+    county: str,
+    proxy_url: str,
+    scrape_do_token: str,
+    scraperapi_key: str,
+) -> tuple[int | None, bool]:
+    if known_city_id:
+        return int(known_city_id), True
 
-    for c_name, c_slug, is_exact in candidates:
-        if not c_name:
-            continue
-        if c_slug:
-            try:
-                r_page = _olx_get(f"https://www.olx.pl/{c_slug}/", timeout=7)
-                if r_page.status_code == 200:
-                    for pat in (
-                        r"city_id=(\d+)",
-                        r'\\?"cityId\\?"\s*:\s*(\d+)',
-                        r'\\?"city\\?"\s*:\s*\{\s*\\?"id\\?"\s*:\s*(\d+)',
-                    ):
-                        m = re.search(pat, r_page.text)
-                        if m:
-                            return int(m.group(1)), is_exact
-            except Exception:
-                pass
+    # Sprawdź, czy powiat ma wbudowane ID (0 dodatkowych zapytań HTTP!)
+    if county and county.lower() in PL_CITIES_DB and PL_CITIES_DB[county.lower()][4]:
+        return int(PL_CITIES_DB[county.lower()][4]), False
 
-        try:
-            r_api = _olx_get("https://www.olx.pl/api/v1/offers/", params={"query": c_name, "limit": 25}, timeout=7)
-            if r_api.status_code == 200:
-                for it in r_api.json().get("data") or []:
-                    loc_city = ((it.get("location") or {}).get("city") or {})
-                    cid = loc_city.get("id")
-                    cname = (loc_city.get("name") or "").lower()
-                    if cid and cname == c_name.lower():
-                        if lat is not None and lon is not None:
-                            m_obj = it.get("map") or {}
-                            if m_obj.get("lat") and m_obj.get("lon"):
-                                if haversine_km(lat, lon, float(m_obj["lat"]), float(m_obj["lon"])) > 25:
-                                    continue
-                        return int(cid), is_exact
-        except Exception:
-            pass
+    if slug:
+        resp, _ = smart_olx_get(
+            f"https://www.olx.pl/{slug}/",
+            is_html=True,
+            proxy_url=proxy_url,
+            scrape_do_token=scrape_do_token,
+            scraperapi_key=scraperapi_key,
+        )
+        if resp is not None and resp.status_code == 200:
+            for pat in (
+                r"city_id=(\d+)",
+                r'\\?"cityId\\?"\s*:\s*(\d+)',
+                r'\\?"city\\?"\s*:\s*\{\s*\\?"id\\?"\s*:\s*(\d+)',
+            ):
+                m = re.search(pat, resp.text)
+                if m:
+                    return int(m.group(1)), True
 
     return None, False
 
@@ -849,15 +1025,11 @@ def parse_natural_query(raw: str) -> dict:
 
 
 def generate_typo_queries(base_query: str) -> list[tuple[str, str, str]]:
-    """
-    Zwraca listę krotek: (pełne_zapytanie_z_literówką, oryginalne_słowo, słowo_z_literówką).
-    """
     tokens = base_query.split()
     if not tokens:
         return []
 
     variants: list[tuple[str, str, str]] = []
-
     for idx, tok in enumerate(tokens):
         tl = tok.lower()
         if tl in PHONETIC_TYPOS:
@@ -867,7 +1039,6 @@ def generate_typo_queries(base_query: str) -> list[tuple[str, str, str]]:
             if len(variants) >= 2:
                 return variants[:2]
 
-    # Czeski błąd wyłącznie dla długich nazw własnych/modeli (>= 7 znaków, same litery)
     longest_idx = max(range(len(tokens)), key=lambda i: len(tokens[i]))
     word = tokens[longest_idx]
     if len(word) >= 7 and word.isalpha():
@@ -939,7 +1110,6 @@ def analyze_listing_condition_and_errors(
         if re.search(pat, full_low, re.I) and label not in price_traps:
             price_traps.append(label)
 
-    # Sztuczne ceny 1–5 zł przy poszukiwaniu normalnych przedmiotów
     if price_val is not None and price_val <= 5.0 and (max_price is None or max_price >= 150):
         price_traps.append("Sztuczna cena wywoławcza 1–5 zł (faktyczna kwota ukryta w opisie lub na telefon)")
 
@@ -1056,78 +1226,104 @@ def analyze_listing_condition_and_errors(
 
 
 # ==========================================
-# POBIERANIE DANYCH Z OLX API (Z BLOKADĄ FALLBACKU)
+# POBIERANIE DANYCH Z OLX (API + FALLBACK HTML + RELAY)
 # ==========================================
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=600, show_spinner=False)
 def fetch_olx_offers(
     query: str,
     min_price: int | None,
     max_price: int | None,
     city_id: int | None,
+    city_slug: str,
     olx_dist_km: int,
-    pages: int = 2,
-) -> tuple[list[dict], str | None]:
+    proxy_url: str,
+    scrape_do_token: str,
+    scraperapi_key: str,
+) -> tuple[list[dict], str | None, str]:
     api_url = "https://www.olx.pl/api/v1/offers/"
-    base_params: dict[str, str | int] = {"query": query, "limit": 40}
+    params: dict[str, str | int] = {"query": query, "offset": 0, "limit": 50}
 
     if min_price:
-        base_params["filter_float_price:from"] = int(min_price)
+        params["filter_float_price:from"] = int(min_price)
     if max_price:
-        base_params["filter_float_price:to"] = int(max_price)
+        params["filter_float_price:to"] = int(max_price)
     if city_id:
-        base_params["city_id"] = int(city_id)
-        # Dla 0 km (samo miasto) NIE wysyłamy dist=0, bo wywołuje to błędy/fallback w API OLX
+        params["city_id"] = int(city_id)
         if olx_dist_km > 0:
-            base_params["dist"] = int(olx_dist_km)
-
-    items: list[dict] = []
-    seen_ids: set = set()
+            params["dist"] = int(olx_dist_km)
 
     try:
-        for page_idx in range(pages):
-            offset = page_idx * 40
-            resp = _olx_get(api_url, params={**base_params, "offset": offset})
+        # 1. Próba przez JSON API (z automatycznym użyciem bramki przy 403, jeśli podano token)
+        resp, mode = smart_olx_get(
+            api_url,
+            params=params,
+            is_html=False,
+            proxy_url=proxy_url,
+            scrape_do_token=scrape_do_token,
+            scraperapi_key=scraperapi_key,
+        )
 
-            if resp.status_code != 200:
-                if offset == 0:
-                    return [], f"OLX odrzucił zapytanie (kod HTTP {resp.status_code}). Spróbuj ponownie za chwilę."
-                break
-
+        if resp is not None and resp.status_code == 200:
             payload = resp.json()
             meta = payload.get("metadata") or {}
 
-            # 1. Jeśli OLX informuje w metadanych, że znaleziono 0 ofert, przerywamy (ignorujemy oferty zastępcze w 'data')
             total_el = meta.get("total_elements")
             vis_el = meta.get("visible_total_count")
             if (total_el is not None and int(total_el) == 0) or (vis_el is not None and int(vis_el) == 0):
-                break
+                return [], None, mode
 
-            # 2. Jeśli OLX podmienił puste wyszukiwanie na fallback (np. usunął frazę lub poszerzył dystans na całą Polskę)
             suggestion = meta.get("search_suggestion")
             if isinstance(suggestion, dict):
                 sug_type = str(suggestion.get("type") or "").lower()
                 changes = suggestion.get("changes") or {}
                 if sug_type in ("no_results", "empty", "fallback", "extended_distance"):
-                    break
+                    return [], None, mode
                 if isinstance(changes, dict) and ("query" in changes or "city_id" in changes):
-                    break
+                    return [], None, mode
 
             batch = payload.get("data") or []
-            if not batch:
-                break
+            return batch, None, mode
 
-            for it in batch:
-                oid = it.get("id")
-                if oid and oid not in seen_ids:
-                    seen_ids.add(oid)
-                    items.append(it)
+        # 2. Warstwa 2: Fallback do strony HTML (window.__PRERENDERED_STATE__)
+        q_slug = quote(query.strip().replace(" ", "-"))
+        loc_part = f"{city_slug}/" if city_slug else "oferty/"
+        html_url = f"https://www.olx.pl/{loc_part}q-{q_slug}/"
+        html_params: dict[str, str | int] = {}
+        if min_price:
+            html_params["search[filter_float_price:from]"] = int(min_price)
+        if max_price:
+            html_params["search[filter_float_price:to]"] = int(max_price)
+        if city_slug and olx_dist_km > 0:
+            html_params["search[dist]"] = int(olx_dist_km)
 
-            if len(batch) < 40:
-                break
+        html_resp, html_mode = smart_olx_get(
+            html_url,
+            params=html_params or None,
+            is_html=True,
+            proxy_url=proxy_url,
+            scrape_do_token=scrape_do_token,
+            scraperapi_key=scraperapi_key,
+        )
+        if html_resp is not None and html_resp.status_code == 200:
+            extracted = extract_offers_from_html_state(html_resp.text)
+            return extracted, None, f"html_{html_mode}"
+
+        code = resp.status_code if resp is not None else "brak odpowiedzi"
+        if code == 403:
+            cffi_note = (
+                "Biblioteka `curl_cffi` jest aktywna, więc zapora Amazon CloudFront zablokowała bezpośrednio amerykański adres IP serwera Streamlit Cloud."
+                if HAS_CURL_CFFI
+                else "UWAGA: Biblioteka `curl_cffi` NIE jest zainstalowana w kontenerze! Kliknij 'Manage app -> Reboot app' w Streamlit Cloud."
+            )
+            return (
+                [],
+                f"OLX zablokował adres IP serwera (HTTP 403). {cffi_note} "
+                "Rozwiń sekcję '🛡️ Obejście błędu 403' w lewym pasku bocznym i wklej darmowy token Scrape.do (0 zł, bez karty), aby odblokować ruch na stałe.",
+                "blocked_403",
+            )
+        return [], f"OLX odrzucił zapytanie (kod HTTP {code}). Spróbuj ponownie za chwilę.", "error"
     except Exception as exc:
-        return [], f"Błąd połączenia z API OLX: {exc}"
-
-    return items, None
+        return [], f"Błąd połączenia z OLX: {exc}", "exception"
 
 
 def _parse_iso_days(iso_str: str) -> int | None:
@@ -1154,7 +1350,6 @@ def build_scored_dataset(
     user_wants_broken = any(w in q_low for w in ("uszkodzon", "na części", "na czesci"))
     user_wants_free_or_swap = any(w in q_low for w in ("za darmo", "oddam", "zamiana", "zamienię"))
 
-    # (item_dict, typo_query_str, (orig_word, typo_word))
     combined: list[tuple[dict, str | None, tuple[str, str] | None]] = [(it, None, None) for it in main_raw]
     seen_ids = {it.get("id") for it in main_raw if it.get("id")}
 
@@ -1189,7 +1384,6 @@ def build_scored_dataset(
         if url.startswith("/"):
             url = f"https://www.olx.pl{url}"
 
-        # Wyciąganie ceny, stanu i sprawdzenie czy to oferta pracy (salary)
         price_val: float | None = None
         price_label = "Brak ceny"
         negotiable = False
@@ -1225,7 +1419,7 @@ def build_scored_dataset(
             rejected_irrelevant_count += 1
             continue
 
-        # 2. TWARDA WERYFIKACJA CENY (koniec z losowymi kwotami i ofertami bez ceny)
+        # 2. TWARDA WERYFIKACJA CENY
         if not user_wants_free_or_swap and (price_val is None or price_val <= 0):
             rejected_irrelevant_count += 1
             continue
@@ -1260,7 +1454,6 @@ def build_scored_dataset(
                     rejected_irrelevant_count += 1
                     continue
             else:
-                # Brak współrzędnych GPS na ogłoszeniu -> wymagamy dokładnej zgodności miasta
                 if c_folded != target_city_folded:
                     rejected_irrelevant_count += 1
                     continue
@@ -1333,7 +1526,6 @@ def build_scored_dataset(
             **audit,
         })
 
-    # Wyliczanie czystej mediany rynkowej
     clean_prices = [
         o["price_val"]
         for o in parsed_offers
@@ -1407,7 +1599,7 @@ def build_scored_dataset(
 # ==========================================
 # INTERFEJS UŻYTKOWNIKA (STREAMLIT)
 # ==========================================
-st.title("🎯 SmartOLX 2.1 — Audyt Stanu, Trafności i Lokalizacji")
+st.title("🎯 SmartOLX 2.2 — Audyt Stanu, Trafności i Lokalizacji")
 st.caption(
     "Wyszukiwarka blokuje losowe ogłoszenia zastępcze z OLX, rozpoznaje rzeczywisty stan z pełnego opisu "
     "oraz wylicza dokładny dystans w kilometrach od wybranego miejsca."
@@ -1464,11 +1656,17 @@ selected_km = s_col3.select_slider(
     key="radius_input",
 )
 
+# Domyślnie wyłączone, aby pojedyncze wyszukiwanie wykonywało tylko 1 strzał HTTP (mniejsze ryzyko blokady 403)
 enable_typo_hunter = st.toggle(
     "🔤 Łowca literówek sprzedawców (szukaj też błędów pisowni w tytułach)",
-    value=True,
+    value=False,
     help="Sprawdza najczęstsze literówki (np. 'szimano', 'ajfon', 'kercher') i akceptuje ofertę wyłącznie wtedy, gdy ten błąd faktycznie jest w tytule.",
 )
+
+# Pobieranie opcjonalnych kluczy anty-403 ze Streamlit Secrets
+secret_scrape_do = _get_secret("SCRAPE_DO_TOKEN")
+secret_scraperapi = _get_secret("SCRAPERAPI_KEY")
+secret_proxy = _get_secret("PROXY_URL")
 
 with st.sidebar:
     st.header("⚙️ Filtry analizy i stanu")
@@ -1497,6 +1695,23 @@ with st.sidebar:
         ],
     )
 
+    st.divider()
+    with st.expander("🛡️ Obejście błędu 403 (Streamlit Cloud)", expanded=False):
+        st.caption(
+            "Jeśli OLX blokuje amerykańskie IP serwera Streamlit, wklej tu darmowy token z **scrape.do** "
+            "(1000 zapytań/mies. za 0 zł bez karty) lub zapisz go na stałe w **Streamlit Secrets** jako `SCRAPE_DO_TOKEN`."
+        )
+        ui_scrape_do = st.text_input("Darmowy token Scrape.do", value="", type="password")
+        ui_proxy = st.text_input("Lub własne Proxy (http://...)", value="", type="password")
+
+    cffi_status = "✅ curl_cffi aktywne" if HAS_CURL_CFFI else "❌ Brak curl_cffi (zrób Reboot app!)"
+    relay_status = "✅ Bramka anty-403 gotowa" if (secret_scrape_do or ui_scrape_do or secret_scraperapi) else "⚪ Tryb bezpośredni"
+    st.caption(f"Silnik TLS: {cffi_status}\nPołączenie: {relay_status}")
+
+active_scrape_do = ui_scrape_do.strip() or secret_scrape_do
+active_proxy = ui_proxy.strip() or secret_proxy
+active_scraperapi = secret_scraperapi
+
 if user_query.strip():
     parsed = parse_natural_query(user_query)
     q_sig = hashlib.md5(user_query.strip().lower().encode("utf-8")).hexdigest()[:8]
@@ -1520,11 +1735,13 @@ if user_query.strip():
 
     if geo_info:
         city_id, is_exact_city = resolve_olx_city_id(
-            geo_info["city_name"],
-            geo_info["slug"],
-            geo_info["lat"],
-            geo_info["lon"],
-            geo_info.get("county", ""),
+            city_name=geo_info["city_name"],
+            slug=geo_info["slug"],
+            known_city_id=geo_info.get("known_city_id"),
+            county=geo_info.get("county", ""),
+            proxy_url=active_proxy,
+            scrape_do_token=active_scrape_do,
+            scraperapi_key=active_scraperapi,
         )
         padded_km = effective_km if is_exact_city else min(100, effective_km + 20)
         olx_api_dist = next_olx_radius(padded_km)
@@ -1544,26 +1761,32 @@ if user_query.strip():
     st.markdown(" &nbsp;•&nbsp; ".join(info_pills))
 
     with st.spinner("Pobieram ogłoszenia i weryfikuję zgodność przedmiotów z zapytaniem..."):
-        pages_to_fetch = 3 if (geo_info and not city_id) else 2
-        main_raw, err = fetch_olx_offers(
+        main_raw, err, conn_mode = fetch_olx_offers(
             query=active_query,
             min_price=active_min,
             max_price=active_max,
             city_id=city_id,
+            city_slug=geo_info["slug"] if geo_info else "",
             olx_dist_km=olx_api_dist,
-            pages=pages_to_fetch,
+            proxy_url=active_proxy,
+            scrape_do_token=active_scrape_do,
+            scraperapi_key=active_scraperapi,
         )
 
         typo_batches: list[tuple[str, str, str, list[dict]]] = []
         if not err and typo_specs:
             for typo_q, orig_w, wrong_w in typo_specs:
-                t_items, _ = fetch_olx_offers(
+                time.sleep(0.35)
+                t_items, _, _ = fetch_olx_offers(
                     query=typo_q,
                     min_price=active_min,
                     max_price=active_max,
                     city_id=city_id,
+                    city_slug=geo_info["slug"] if geo_info else "",
                     olx_dist_km=olx_api_dist,
-                    pages=1,
+                    proxy_url=active_proxy,
+                    scrape_do_token=active_scrape_do,
+                    scraperapi_key=active_scraperapi,
                 )
                 if t_items:
                     typo_batches.append((typo_q, orig_w, wrong_w, t_items))
@@ -1582,7 +1805,6 @@ if user_query.strip():
             user_radius_km=effective_km,
         )
 
-        # CZYSTY KOMUNIKAT "BRAK OFERT", GDY NIE MA ODPOWIEDNIEGO PRZEDMIOTU
         if not all_offers:
             with st.container(border=True):
                 st.warning("🚫 **Brak ofert** — nie znaleziono odpowiedniego przedmiotu w zadanym obszarze i budżecie.")
